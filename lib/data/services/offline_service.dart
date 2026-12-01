@@ -8,6 +8,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import '../models/checklist_template.dart';
 import '../models/establishment.dart';
 import '../models/inspection_category.dart';
+import '../models/last_inspection.dart';
 
 class OfflineService {
   static const String establishmentsBoxName = 'establishments';
@@ -15,6 +16,7 @@ class OfflineService {
   static const String categoriesBoxName = 'categories';
   static const String inspectionsQueueBoxName = 'inspections_queue';
   static const String prefsBoxName = 'app_prefs';
+  static const String lastInspectionsBoxName = 'last_inspections';
 
   static Box<String> get inspectionsQueueBox =>
       Hive.box<String>(inspectionsQueueBoxName);
@@ -30,6 +32,7 @@ class OfflineService {
     await _openCacheBox<InspectionCategory>(categoriesBoxName);
     await Hive.openBox<String>(inspectionsQueueBoxName);
     await Hive.openBox<String>(prefsBoxName);
+    await Hive.openBox<String>(lastInspectionsBoxName);
   }
 
   // [REF: CACHE_BOX_SELF_HEAL]
@@ -145,7 +148,8 @@ class OfflineService {
   /// Fetches every row of [table], paging past PostgREST's max-rows cap
   /// (1000 on Supabase by default — establishments alone is ~4500 rows, so
   /// a bare select() would silently truncate the offline mirror).
-  static Future<List<Map<String, dynamic>>> _fetchAllRows(String table) async {
+  static Future<List<Map<String, dynamic>>> _fetchAllRows(String table,
+      {String columns = '*'}) async {
     const page = 1000;
     final rows = <Map<String, dynamic>>[];
     for (var from = 0;; from += page) {
@@ -155,7 +159,7 @@ class OfflineService {
       // masterlist import and silently vanish from the offline mirror.
       final List<dynamic> data = await Supabase.instance.client
           .from(table)
-          .select()
+          .select(columns)
           .order('id', ascending: true)
           .range(from, from + page - 1);
       rows.addAll(data.cast<Map<String, dynamic>>());
@@ -411,9 +415,104 @@ class OfflineService {
       }
 
       debugPrint('Synced ${tempBox.length} templates successfully.');
+
+      // ── 4. Last inspection per establishment ──────────────────────────────
+      // Last on purpose: it is a convenience for the form, so a failure here
+      // must not cost the device any of the master data above.
+      await _syncLastInspections();
     } catch (e, st) {
       debugPrint('Sync failed, relying on local cache: $e\n$st');
     }
+  }
+
+  // ─── Last inspection memory ─────────────────────────────────────────────────
+
+  static Box<String> get _lastInspectionsBox =>
+      Hive.box<String>(lastInspectionsBoxName);
+
+  /// What this device knows about the establishment's previous inspection, or
+  /// null when it has none on record.
+  static LastInspection? lastInspectionFor(String establishmentId) {
+    final stored = _lastInspectionsBox.get(establishmentId);
+    if (stored == null) return null;
+    try {
+      return LastInspection.fromJson(jsonDecode(stored) as Map<String, dynamic>);
+    } catch (e) {
+      debugPrint('Unreadable last inspection for $establishmentId: $e');
+      return null;
+    }
+  }
+
+  /// Records a just-submitted log (its queue JSON) as the establishment's last
+  /// inspection, so the next form on THIS device has it at once — offline, and
+  /// before the log has uploaded.
+  static Future<void> rememberInspection(Map<String, dynamic> log) async {
+    final establishmentId = log['establishment_id']?.toString() ?? '';
+    if (establishmentId.isEmpty) return;
+    final submitted = LastInspection.fromLog(log);
+    if (!submitted.isNewerThan(lastInspectionFor(establishmentId))) return;
+    await _lastInspectionsBox.put(establishmentId, jsonEncode(submitted.toJson()));
+  }
+
+  // [REF: LAST_INSPECTION_SYNC]
+  /// Refills the box from the server, so inspections made on OTHER devices are
+  /// remembered here too.
+  ///
+  /// Two passes, because `results` is the heavy column: one light row per log
+  /// decides which log is each establishment's newest, then the answers are
+  /// downloaded only for the newest logs this device has not stored yet — and
+  /// of those, only the ones that failed something. After the first sync that
+  /// is a handful of rows per launch.
+  ///
+  /// Entries are only ever replaced by a newer inspection, never removed: a
+  /// log still waiting in this device's queue is newer than anything the
+  /// server has, and it must keep winning until it uploads.
+  static Future<void> _syncLastInspections() async {
+    // shortcut: one light row for every log ever written (~150 B each); add an
+    // inspection_date floor once the table holds several years of inspections.
+    final rows = await _fetchAllRows('inspection_logs',
+        columns: 'id,establishment_id,category_id,inspection_date');
+
+    final newest = <String, LastInspection>{};
+    for (final row in rows) {
+      final establishmentId = row['establishment_id']?.toString() ?? '';
+      if (establishmentId.isEmpty) continue;
+      final candidate = LastInspection.fromLog(row);
+      if (candidate.isNewerThan(newest[establishmentId])) {
+        newest[establishmentId] = candidate;
+      }
+    }
+
+    newest.removeWhere((establishmentId, server) {
+      final local = lastInspectionFor(establishmentId);
+      return local != null &&
+          (local.logId == server.logId || !server.isNewerThan(local));
+    });
+    if (newest.isEmpty) return;
+
+    final failedByLog = <String, Set<String>>{};
+    final logIds = newest.values.map((l) => l.logId).toList();
+    // 100 uuids keep the request URL under 4 KB.
+    for (var i = 0; i < logIds.length; i += 100) {
+      final List<dynamic> data = await Supabase.instance.client
+          .from('inspection_logs')
+          .select('id,results')
+          .inFilter('id', logIds.skip(i).take(100).toList())
+          // A string, so it is sent as jsonb containment; a Dart List here
+          // would be encoded as a Postgres array literal.
+          .contains('results', jsonEncode([{'answer': 'Fail'}]));
+      for (final row in data) {
+        failedByLog[row['id'].toString()] =
+            LastInspection.failedIn(row['results'] as List?);
+      }
+    }
+
+    await _lastInspectionsBox.putAll({
+      for (final e in newest.entries)
+        e.key: jsonEncode(
+            e.value.withFailed(failedByLog[e.value.logId] ?? const {}).toJson()),
+    });
+    debugPrint('Remembered the last inspection of ${newest.length} establishment(s).');
   }
 
   static List<Establishment> getLocalEstablishments() {

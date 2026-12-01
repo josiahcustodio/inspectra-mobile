@@ -8,7 +8,15 @@ import '../../core/theme/app_colors.dart';
 class ChecklistItemCard extends StatelessWidget {
   final ChecklistTemplate item;
 
-  const ChecklistItemCard({super.key, required this.item});
+  /// True when this item was marked Fail on the establishment's previous
+  /// inspection — the thing a re-inspection is there to check.
+  final bool failedLastTime;
+
+  const ChecklistItemCard({
+    super.key,
+    required this.item,
+    this.failedLastTime = false,
+  });
 
   IconData _getIconForSubCategory(String subCategory) {
     final lower = subCategory.toLowerCase();
@@ -96,6 +104,42 @@ class ChecklistItemCard extends StatelessWidget {
                               height: 1.3,
                             ),
                           ),
+                          // [REF: FAILED_LAST_TIME_BADGE]
+                          // Icon and words, not colour alone: it sits beside a
+                          // red FAIL state and must not read as this visit's
+                          // verdict.
+                          if (failedLastTime) ...[
+                            const SizedBox(height: 8),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 8, vertical: 4),
+                              decoration: BoxDecoration(
+                                color: AppColors.fail.withAlpha(20),
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(
+                                    color: AppColors.fail.withAlpha(70)),
+                              ),
+                              child: const Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(Icons.history_rounded,
+                                      size: 14, color: AppColors.fail),
+                                  SizedBox(width: 4),
+                                  Flexible(
+                                    child: Text(
+                                      'Failed last inspection',
+                                      style: TextStyle(
+                                        fontFamily: '.SF Pro Text',
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                        color: AppColors.fail,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
                         ],
                       ),
                     ),

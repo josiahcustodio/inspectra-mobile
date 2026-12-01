@@ -27,6 +27,9 @@ one, read those before opening source files. If not, the essentials are below.
   `offline_service.dart`), `establishments.update(latitude, longitude)` (GPS pin drain), `inspection_logs` upsert/select (`sync_service.dart`, history limit 50, RLS-scoped).
 - **Offline:** Hive boxes `establishments`, `checklist_templates`, `categories`, `inspections_queue` (JSON by log id), `app_prefs`. Master data syncs at splash;
   an empty server snapshot never wipes the cache. Submit writes the queue first, closes the form, then uploads that entry in the background; otherwise the queue drains **only** when the user taps Sync Now (last-write-wins upsert on `id`).
+- **Last inspection memory** (`data/models/last_inspection.dart`, Hive box `last_inspections`, JSON by establishment id: log id, date, category id, failed item ids):
+  written at submit (`OfflineService.rememberInspection`) and refilled at the end of `syncData` from `inspection_logs` (light pass over all logs, then `results` only for
+  newest logs not stored yet that contain a Fail). The form preselects that category and marks items with "Failed last inspection". Entries are only replaced by a newer inspection.
 - **Scoring** (`providers/rating_provider.dart`, contract in `core/rating_scale.dart` shared with web): `totalDemerits = Σ weight of FAIL` (missing weight = 5);
   `score = clamp(100 − totalDemerits, 0, 100)` only when every item answered; N/A free. Bands 90–100 Excellent #10B981, 70–89 Very Satisfactory #F59E0B, 0–69 Satisfactory #EF4444.
 - **Sanitary Order** (`core/sanitary_order.dart`): offered when any FAIL; needs note + correction per defect, time given, deadline (≤ +365 d), received-by. Writes `so_issued_at`,

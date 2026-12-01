@@ -13,6 +13,7 @@ import '../../data/models/checklist_template.dart';
 import '../../data/models/establishment.dart';
 import '../../data/models/inspection_category.dart';
 import '../../data/models/inspection_log.dart';
+import '../../data/models/last_inspection.dart';
 import '../../data/services/auth_service.dart';
 import '../../data/services/offline_service.dart';
 import '../../data/services/sync_service.dart';
@@ -38,10 +39,16 @@ class _InspectionFormScreenState extends State<InspectionFormScreen> {
   /// since syncData only runs at launch.
   List<CategoryOption> _categoryOptions = const [];
 
-  /// Null until the inspector picks. The form opens with no category chosen —
-  /// deliberately, because D4 moves this decision to inspection time and
-  /// nothing on the establishment is allowed to make it for them.
+  /// Null until a category is chosen. D4 moves this decision to inspection
+  /// time, so nothing on the establishment record makes it — the one thing
+  /// that does preselect it is the checklist the previous inspection actually
+  /// used ([REF: CATEGORY_FROM_LAST_INSPECTION]), which the inspector can
+  /// still change.
   CategoryOption? _category;
+
+  /// The establishment's previous inspection as this device knows it; null on
+  /// a first inspection. Read once, like the category options.
+  LastInspection? _last;
 
   CategorySuggestion? _suggestion;
 
@@ -113,6 +120,7 @@ class _InspectionFormScreenState extends State<InspectionFormScreen> {
     // submitting a blank one.
     _pointPersonController.text = cached.pointPersonEmail ?? '';
     _categoryOptions = OfflineService.getLocalCategoryOptions();
+    _last = OfflineService.lastInspectionFor(widget.establishment.id);
 
     // [REF: CATEGORY_SUGGESTION_SOURCE]
     // Only selectable categories are offered to the suggester, so a rule
@@ -168,7 +176,24 @@ class _InspectionFormScreenState extends State<InspectionFormScreen> {
     // form; `init` then runs on every pick.
     if (!_initialized) {
       _initialized = true;
-      Provider.of<RatingProvider>(context, listen: false).reset();
+      final ratingProvider = Provider.of<RatingProvider>(context, listen: false);
+
+      // [REF: CATEGORY_FROM_LAST_INSPECTION]
+      // A re-inspection opens on the checklist the last one used. Only when
+      // that category is still selectable on this device; otherwise the form
+      // opens empty as before, and the picker row says why it cannot be used.
+      final remembered = _categoryOptions
+          .where((o) => o.isSelectable && o.category.id == _last?.categoryId)
+          .firstOrNull;
+      if (remembered == null) {
+        ratingProvider.reset();
+      } else {
+        _category = remembered;
+        _templates =
+            OfflineService.getLocalTemplatesByCategoryId(remembered.category.id);
+        // init clears the previous inspection's state exactly as reset does.
+        ratingProvider.init(_templates);
+      }
     }
   }
 
@@ -708,6 +733,15 @@ class _InspectionFormScreenState extends State<InspectionFormScreen> {
       return;
     }
 
+    // Remembered on this device at once, so the next inspection here opens on
+    // the same checklist with these failures marked, even before any sync.
+    // A convenience only: it must never stop the upload or the pop below.
+    try {
+      await OfflineService.rememberInspection(log.toJson());
+    } catch (e) {
+      debugPrint('Could not remember this inspection locally: $e');
+    }
+
     // Mirror the address locally, so opening this establishment again before
     // the next sync shows it.
     final cachedEst = OfflineService.getEstablishmentById(widget.establishment.id);
@@ -944,7 +978,45 @@ class _InspectionFormScreenState extends State<InspectionFormScreen> {
     // `AnimatedContainer` and the notes `AnimatedSize` interpolate from
     // whatever their element last held, so re-used elements would animate a
     // new checklist's rows out of the old one's selection states.
-    return ChecklistItemCard(key: ValueKey(item.id), item: item);
+    return ChecklistItemCard(
+      key: ValueKey(item.id),
+      item: item,
+      failedLastTime: _last?.failedItemIds.contains(item.id) ?? false,
+    );
+  }
+
+  /// One line under the picker saying where the preselected checklist came
+  /// from, so a category nobody tapped does not look like a glitch.
+  Widget _buildLastInspectionNote() {
+    final last = _last;
+    if (last == null || _category?.category.id != last.categoryId) {
+      return const SizedBox.shrink();
+    }
+    final failed =
+        _templates.where((t) => last.failedItemIds.contains(t.id)).length;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Icon(Icons.history_rounded,
+              size: 16, color: AppColors.textSecondary),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              'Same checklist as the last inspection. '
+              '${failed == 0 ? 'No items failed then.' : '$failed item${failed == 1 ? '' : 's'} that failed then ${failed == 1 ? 'is' : 'are'} marked below.'}',
+              style: const TextStyle(
+                fontFamily: '.SF Pro Text',
+                fontSize: 12,
+                height: 1.4,
+                color: AppColors.textSecondary,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   // [REF: PIN_LOCATION]
@@ -1196,6 +1268,7 @@ class _InspectionFormScreenState extends State<InspectionFormScreen> {
                           onSelected: _onCategorySelected,
                         ),
                         const SizedBox(height: 8),
+                        _buildLastInspectionNote(),
 
                         _buildChecklist(),
                   const Divider(height: 32, thickness: 2),
